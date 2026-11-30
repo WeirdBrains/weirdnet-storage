@@ -1,7 +1,7 @@
-# weirdnet-storage release config for weirdnet-project-helpers (scripts/weirdnet_release.py).
-# Usage: python3 scripts/weirdnet_release.py [--patch|--major|--version X.Y.Z] [--dry-run]
+# weirdnet-storage release config for weirdnet-project-helpers (scripts/weirdnet-release/run).
+# Usage: scripts/weirdnet-release/run [--patch|--major|--version X.Y.Z] [--dry-run]
 # Notes come from CHANGELOG.md `## [Unreleased]`; a message is optional.
-helpers = "0.4.0"
+helpers = "0.5.0"
 project = "weirdnet-storage"
 next = ["docs.rs builds https://docs.rs/weirdnet-storage/{version} from the crates.io upload"]
 
