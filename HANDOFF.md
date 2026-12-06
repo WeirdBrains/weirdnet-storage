@@ -2,15 +2,15 @@
 
 Running notes for [weirdnet-storage](https://github.com/WeirdBrains/weirdnet-storage), newest first.
 
-## 2026-12-06: secure_delete option and WAL truncate checkpoint
+## 2026-12-06: v0.1.3, secure_delete option and WAL truncate checkpoint
 
 - What changed: `DbOptions` (`#[non_exhaustive]`, `secure_delete`) with new `open_with` and `migrate_with`, which set `PRAGMA secure_delete = ON` per connection and read it back (an unapplied setting is an error). `set_secure_delete`/`secure_delete` set and read it directly. `checkpoint_truncate` runs `PRAGMA wal_checkpoint(TRUNCATE)` and returns a `Checkpoint` (busy flag, log and checkpointed frame counts). `open` and `migrate` keep their signatures and delegate with the default options. README section "Deleting for good" and changelog updated. Requested for Ymir's stored voices.
 - Finding: SQLCipher already turns `secure_delete` on for keyed databases (a plain `open` with a key reads back ON); unkeyed databases default to off. After a `TRUNCATE` checkpoint that finishes, SQLite reports 0 for both frame counts because the WAL is reset.
-- Commits: this push (code, tests, docs and this entry).
+- Commits: `ab46e2c` (code, tests, docs and this entry; CI green on Linux, macOS, Windows, Android and iOS) and the `release: v0.1.3` commit `47c1926`, tagged [v0.1.3](https://github.com/WeirdBrains/weirdnet-storage/releases/tag/v0.1.3). On [crates.io](https://crates.io/crates/weirdnet-storage/0.1.3); docs on [docs.rs](https://docs.rs/weirdnet-storage/0.1.3).
 - Checks: cargo fmt, clippy (`-D warnings`) with default, all and no default features, `cargo test --all-features`, `cargo doc` with `-D warnings`, `cargo semver-checks --all-features` (229 pass, no semver update required, so a patch release). New tests: the pragma reads back ON for keyed and unkeyed databases through `open_with` and `migrate_with`; after a delete and a truncate checkpoint a known marker is absent from the database file and the `-wal` file (plaintext database on purpose, so the bytes can be scanned), with a control showing it stays without `secure_delete`; a reader makes the checkpoint report busy rather than fail; outside WAL mode the counts are -1.
 - Not tested: the byte scan on an encrypted file (the marker is never in the clear there); multi-process writers during a checkpoint.
 - Left: nothing.
-- Next: release as v0.1.3, then the weirdnet-storage page and guide on [net.weirdbrains.com](https://net.weirdbrains.com/crates/storage).
+- Next: released as v0.1.3; the weirdnet-storage page and guide on [net.weirdbrains.com](https://net.weirdbrains.com/crates/storage).
 ## 2026-11-25: v0.1.2, replication, failover and retention release
 
 - What changed: v0.1.2 publishes the replication, hot standby, failover and retention features (see the entry below) as an additive patch on the 0.1 line, so `^0.1` dependents can enable them without a new release of their own.
