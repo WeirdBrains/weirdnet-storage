@@ -6,6 +6,8 @@ All notable changes to weirdnet-storage are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-06
+
 ### Added
 
 - `DbOptions` with `secure_delete`, applied by the new `open_with` and `migrate_with`: sets
