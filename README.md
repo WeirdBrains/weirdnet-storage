@@ -8,6 +8,9 @@ and no brand: callers bring their migrations, table registry and queries.
 - `rekey`: re-encrypt in place; `encrypt_plaintext_in_place`: convert a plaintext file,
   verified before it replaces the original.
 - `migrate`: an ordered list of migrations in one transaction, with a hook after each one.
+- `open_with`, `migrate_with`: the same with `DbOptions`, for example `secure_delete`, which
+  zeroes deleted content and is read back to check it took. `checkpoint_truncate` copies the
+  WAL back into the file and empties the `-wal` file, reporting busy and frame counts.
 - `savepoint`, `begin`/`release`/`rollback`: all-or-nothing units that nest.
 - `files`: private folders, 0600 files written through a side file and renamed into place.
 - `snapshot_to`: an online copy of an open database, keyed the same way.
@@ -19,6 +22,28 @@ and no brand: callers bring their migrations, table registry and queries.
 - `retention` (`retention` feature): minimum-age policies (for example seven years) that
   refuse earlier deletes and edits, a hash-chained seal ledger, purges of expired rows only,
   verification, and encrypted archives for cold storage.
+
+## Deleting for good
+
+`secure_delete` makes SQLite overwrite deleted content with zeros. In WAL mode (which
+`migrate` sets) the old pages can still sit in the `-wal` file, so checkpoint after a delete:
+
+```rust
+use weirdnet_storage::{DbOptions, checkpoint_truncate, migrate_with, open_with};
+
+let opts = DbOptions::new().secure_delete(true);
+let mut conn = open_with(&path, Some(&key), "voices", &opts)?;
+migrate_with(&mut conn, MIGRATIONS, MIGRATIONS.len(), &opts, |_, _| Ok::<_, StorageError>(()))?;
+conn.execute("DELETE FROM voices WHERE id = ?1", [id])?;
+let cp = checkpoint_truncate(&conn)?;
+if !cp.complete() {
+    // another connection is reading: retry later (cp.busy, cp.log_frames, cp.checkpointed_frames)
+}
+```
+
+`secure_delete` is a per-connection setting, so open every connection with the options.
+SQLCipher already turns it on for keyed databases; the option also covers unkeyed ones and
+fails if SQLite does not apply it.
 
 ## Keys
 

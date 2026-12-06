@@ -22,8 +22,8 @@ pub mod sync;
 mod tx;
 
 pub use db::{
-    RawKey, apply_key, encrypt_plaintext_in_place, has_cipher, migrate, open, open_foreign_readonly, open_in_memory, open_readonly, rekey,
-    schema_version, snapshot_to,
+    Checkpoint, DbOptions, RawKey, apply_key, checkpoint_truncate, encrypt_plaintext_in_place, has_cipher, migrate, migrate_with, open,
+    open_foreign_readonly, open_in_memory, open_readonly, open_with, rekey, schema_version, secure_delete, set_secure_delete, snapshot_to,
 };
 pub use error::{Result, StorageError};
 #[cfg(any(feature = "replication", feature = "retention"))]

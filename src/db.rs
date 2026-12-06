@@ -86,6 +86,92 @@ pub fn rekey(conn: &Connection, new_key: &RawKey) -> Result<()> {
 /// start) and verify the key. `what` names the database in the wrong-key error. A file this
 /// call created is removed again if opening fails.
 pub fn open(path: &Path, key: Option<&RawKey>, what: &str) -> Result<Connection> {
+    open_with(path, key, what, &DbOptions::default())
+}
+
+/// Connection settings for [`open_with`] and [`migrate_with`]. The default changes nothing,
+/// so `open_with(.., &DbOptions::default())` is [`open`] and `migrate_with` with it is
+/// [`migrate`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DbOptions {
+    /// Turn on `PRAGMA secure_delete` for the connection, and check that it took: SQLite
+    /// overwrites deleted content with zeros instead of leaving it in free pages. SQLCipher
+    /// already turns it on for keyed databases; this makes it explicit and checked, and covers
+    /// unkeyed ones. `false` leaves the setting as it is.
+    pub secure_delete: bool,
+}
+
+impl DbOptions {
+    /// The default: nothing changed.
+    pub const fn new() -> Self {
+        Self { secure_delete: false }
+    }
+
+    /// Set [`DbOptions::secure_delete`].
+    pub const fn secure_delete(mut self, on: bool) -> Self {
+        self.secure_delete = on;
+        self
+    }
+}
+
+fn apply_options(conn: &Connection, opts: &DbOptions) -> Result<()> {
+    if opts.secure_delete {
+        set_secure_delete(conn, true)?;
+    }
+    Ok(())
+}
+
+/// Set `PRAGMA secure_delete` on this connection (it is per connection, not stored in the
+/// file) and read it back: a SQLite that does not apply it is an error, never ignored.
+pub fn set_secure_delete(conn: &Connection, on: bool) -> Result<()> {
+    conn.execute_batch(if on { "PRAGMA secure_delete = ON;" } else { "PRAGMA secure_delete = OFF;" })?;
+    if secure_delete(conn)? != on {
+        return Err(StorageError::invalid("secure_delete", "SQLite did not apply the setting"));
+    }
+    Ok(())
+}
+
+/// Whether `PRAGMA secure_delete` is on for this connection (`FAST` counts as off: it does not
+/// overwrite content in pages that are not otherwise written).
+pub fn secure_delete(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row("PRAGMA secure_delete", [], |r| r.get::<_, i64>(0))? == 1)
+}
+
+/// What [`checkpoint_truncate`] did: SQLite's `PRAGMA wal_checkpoint` result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Checkpoint {
+    /// Another connection blocked the checkpoint from finishing: the WAL was not fully copied
+    /// back or not truncated. Retry when it is idle.
+    pub busy: bool,
+    /// Frames in the WAL (`-1` when the database is not in WAL mode). After a checkpoint that
+    /// finishes, the WAL is reset and SQLite reports `0` here and in `checkpointed_frames`;
+    /// when it is busy they say how far it got.
+    pub log_frames: i64,
+    /// Frames copied back into the database file (`-1` when not in WAL mode).
+    pub checkpointed_frames: i64,
+}
+
+impl Checkpoint {
+    /// Every frame was copied back and the WAL file is truncated to zero bytes.
+    pub fn complete(&self) -> bool {
+        !self.busy && self.log_frames == self.checkpointed_frames
+    }
+}
+
+/// Copy the whole WAL back into the database file and truncate the `-wal` file to zero bytes
+/// (`PRAGMA wal_checkpoint(TRUNCATE)`). [`migrate`] puts databases in WAL mode, so content
+/// that was deleted or overwritten stays in the `-wal` file until a checkpoint; with
+/// [`DbOptions::secure_delete`] on, run this after a delete to clear it from both files. A
+/// busy result is reported in [`Checkpoint::busy`], not as an error.
+pub fn checkpoint_truncate(conn: &Connection) -> Result<Checkpoint> {
+    Ok(conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        Ok(Checkpoint { busy: r.get::<_, i64>(0)? != 0, log_frames: r.get(1)?, checkpointed_frames: r.get(2)? })
+    })?)
+}
+
+/// [`open`] with [`DbOptions`] applied to the connection once the key is verified.
+pub fn open_with(path: &Path, key: Option<&RawKey>, what: &str, opts: &DbOptions) -> Result<Connection> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -100,6 +186,7 @@ pub fn open(path: &Path, key: Option<&RawKey>, what: &str) -> Result<Connection>
         apply_key(&conn, key)?;
         conn.busy_timeout(BUSY)?;
         check_key(&conn, what)?;
+        apply_options(&conn, opts)?;
         Ok(conn)
     })();
     if r.is_err() && created {
@@ -195,8 +282,21 @@ pub fn migrate<E: From<StorageError>>(
     conn: &mut Connection,
     migrations: &[&str],
     upto: usize,
+    applied: impl FnMut(&Transaction, usize) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    migrate_with(conn, migrations, upto, &DbOptions::default(), applied)
+}
+
+/// [`migrate`] with [`DbOptions`] applied first, so the migrations already run with them (for
+/// example a data upgrade that deletes rows with `secure_delete` on).
+pub fn migrate_with<E: From<StorageError>>(
+    conn: &mut Connection,
+    migrations: &[&str],
+    upto: usize,
+    opts: &DbOptions,
     mut applied: impl FnMut(&Transaction, usize) -> std::result::Result<(), E>,
 ) -> std::result::Result<(), E> {
+    apply_options(conn, opts).map_err(E::from)?;
     let sql = |r: rusqlite::Result<()>| r.map_err(|e| E::from(StorageError::from(e)));
     sql(conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;"))?;
     sql(conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);"))?;
@@ -388,5 +488,101 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
         }
+    }
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    fn file_bytes(p: &Path) -> Vec<u8> {
+        std::fs::read(p).unwrap_or_default()
+    }
+
+    #[test]
+    fn secure_delete_reads_back_on_for_encrypted_and_plaintext_databases() {
+        let t = tempfile::tempdir().unwrap();
+        let sd = DbOptions::new().secure_delete(true);
+        for (name, key) in [("enc.database", Some([4u8; 32])), ("plain.database", None)] {
+            let p = t.path().join(name);
+            let mut c = open_with(&p, key.as_ref(), "test", &sd).unwrap();
+            assert!(secure_delete(&c).unwrap(), "{name}");
+            migrate_with(&mut c, M, M.len(), &sd, none).unwrap();
+            assert!(secure_delete(&c).unwrap(), "{name}");
+            set_secure_delete(&c, false).unwrap();
+            assert!(!secure_delete(&c).unwrap(), "{name}");
+            migrate_with(&mut c, M, M.len(), &sd, none).unwrap();
+            assert!(secure_delete(&c).unwrap(), "{name}: migrate_with turns it on");
+            drop(c);
+            // per connection, not stored: a plain open gets the default again. SQLCipher turns
+            // it on for every keyed database; an unkeyed one gets SQLite's default (off).
+            let plain = open(&p, key.as_ref(), "test").unwrap();
+            assert_eq!(secure_delete(&plain).unwrap(), key.is_some(), "{name}");
+        }
+        let mut c = open_in_memory().unwrap();
+        migrate_with(&mut c, M, M.len(), &DbOptions::default(), none).unwrap();
+        assert_eq!(DbOptions::default(), DbOptions::new());
+    }
+
+    /// Plaintext databases on purpose: the byte scan looks for the marker itself, which an
+    /// encrypted file never holds in the clear.
+    fn delete_and_checkpoint(secure: bool) -> (bool, bool, Checkpoint) {
+        const MARKER: &[u8] = b"weirdnet-storage secure_delete marker 6f1d0c2a9b7e4f58";
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("x.database");
+        let wal = t.path().join("x.database-wal");
+        let mut c = open_with(&p, None, "test", &DbOptions::new().secure_delete(secure)).unwrap();
+        if !secure {
+            set_secure_delete(&c, false).unwrap();
+        }
+        migrate(&mut c, &["CREATE TABLE v (id INTEGER PRIMARY KEY, data BLOB NOT NULL);"], 1, none).unwrap();
+        c.execute("INSERT INTO v (id, data) VALUES (1, zeroblob(100))", []).unwrap();
+        c.execute("INSERT INTO v (id, data) VALUES (2, ?1)", [MARKER]).unwrap();
+        c.execute("INSERT INTO v (id, data) VALUES (3, zeroblob(100))", []).unwrap();
+        let first = checkpoint_truncate(&c).unwrap();
+        assert!(first.complete(), "{first:?}");
+        assert!(contains(&file_bytes(&p), MARKER), "the marker reached the database file");
+        c.execute("DELETE FROM v WHERE id = 2", []).unwrap();
+        let cp = checkpoint_truncate(&c).unwrap();
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0, "TRUNCATE empties the -wal file");
+        let r = (contains(&file_bytes(&p), MARKER), contains(&file_bytes(&wal), MARKER), cp);
+        drop(c);
+        r
+    }
+
+    #[test]
+    fn secure_delete_and_checkpoint_clear_deleted_content_from_the_files() {
+        let (in_db, in_wal, cp) = delete_and_checkpoint(true);
+        assert!(cp.complete(), "{cp:?}");
+        assert!(!in_db, "deleted content is gone from the database file");
+        assert!(!in_wal, "and from the -wal file");
+        // the control: without secure_delete the deleted bytes stay in the file
+        let (in_db, _, _) = delete_and_checkpoint(false);
+        assert!(in_db, "without secure_delete the marker stays in a free block");
+    }
+
+    #[test]
+    fn checkpoint_outside_wal_mode_reports_no_log() {
+        let c = open_in_memory().unwrap();
+        let cp = checkpoint_truncate(&c).unwrap();
+        assert!(!cp.busy && cp.log_frames == -1 && cp.checkpointed_frames == -1, "{cp:?}");
+    }
+
+    #[test]
+    fn a_reader_makes_the_checkpoint_busy_not_an_error() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("x.database");
+        let mut w = open(&p, None, "test").unwrap();
+        migrate(&mut w, M, M.len(), none).unwrap();
+        w.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let mut r = open(&p, None, "test").unwrap();
+        w.execute("INSERT INTO a VALUES (1)", []).unwrap();
+        let rtx = r.transaction().unwrap();
+        rtx.query_row("SELECT count(*) FROM a", [], |r| r.get::<_, i64>(0)).unwrap();
+        w.execute("INSERT INTO a VALUES (2)", []).unwrap();
+        let cp = checkpoint_truncate(&w).unwrap();
+        assert!(cp.busy && !cp.complete(), "{cp:?}");
+        rtx.commit().unwrap();
+        assert!(checkpoint_truncate(&w).unwrap().complete());
+        assert_eq!(std::fs::metadata(t.path().join("x.database-wal")).unwrap().len(), 0);
     }
 }

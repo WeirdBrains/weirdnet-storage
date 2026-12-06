@@ -6,6 +6,16 @@ All notable changes to weirdnet-storage are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `DbOptions` with `secure_delete`, applied by the new `open_with` and `migrate_with`: sets
+  `PRAGMA secure_delete = ON` on the connection and reads it back. `set_secure_delete` and
+  `secure_delete` set and read it directly.
+- `checkpoint_truncate`: `PRAGMA wal_checkpoint(TRUNCATE)`, returning a `Checkpoint` with the
+  busy flag and frame counts.
+
+`open` and `migrate` are unchanged.
+
 ## [0.1.2] - 2026-11-25
 
 ### Added
